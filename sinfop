@@ -1,0 +1,223 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["rich>=13"]
+# ///
+"""sinfop — cluster capacity (nodes, CPUs, memory) as a Rich table.
+
+Data comes from `scontrol show node -o`; the queue lives in the sibling script squeuep.
+"""
+
+import argparse
+import json
+import signal
+import subprocess
+import sys
+from typing import Optional, Union
+
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
+
+import watchui
+
+NODE_COLS = ["node", "state", "cpus", "mem", "load", "reason"]
+
+BAR_WIDTH = 8
+
+NODE_STYLE = {
+    "IDLE": "green",
+    "MIXED": "yellow",
+    "ALLOCATED": "cyan",
+    "COMPLETING": "cyan",
+    "RESERVED": "blue",
+    "UNKNOWN": "dim",
+}
+
+
+def parse_line(line: str) -> dict[str, str]:
+    """Split a `scontrol -o` record into key=value pairs.
+
+    Values are not escaped, so a value with spaces (Reason, OS) spills into tokens without
+    an '='; those are glued back onto the previous value.
+    """
+    fields: dict[str, str] = {}
+    last = ""
+    for token in line.split():
+        key, sep, value = token.partition("=")
+        if sep:
+            fields[key] = value
+            last = key
+        elif last:
+            fields[last] += " " + token
+    return fields
+
+
+def as_int(raw: Optional[str]) -> int:
+    """scontrol's numbers as int; junk (empty, N/A) counts as 0."""
+    value = (raw or "").strip()
+    return int(value) if value.isdigit() else 0
+
+
+def usage_bar(alloc: int, total: int, label: str) -> Text:
+    """Fixed-width bar of the allocated share, coloured by pressure, then the raw numbers."""
+    ratio = alloc / total if total else 0.0
+    filled = max(0, min(BAR_WIDTH, round(ratio * BAR_WIDTH)))
+    style = "green" if ratio < 0.6 else "yellow" if ratio < 0.85 else "red"
+    cell = Text("█" * filled, style=style)
+    cell.append("░" * (BAR_WIDTH - filled), style="dim")
+    cell.append(f" {label}")
+    return cell
+
+
+def used_bar(d: dict[str, str]) -> Text:
+    """Kernel-side memory use (RealMemory - FreeMem), or '-' when slurmd reported no FreeMem."""
+    real = as_int(d.get("RealMemory"))
+    free = (d.get("FreeMem") or "").strip()
+    if not free.isdigit():
+        return Text("-")
+    used = max(real - int(free), 0)
+    # the total is already the denominator shown in MEM, so only the used figure here
+    return usage_bar(used, real, human_mb(str(used)))
+
+
+def human_mb(raw: Optional[str]) -> str:
+    """MB as a plain number -> '609G'; junk -> '-'; zero -> '0G'."""
+    value = (raw or "").strip()
+    if not value.isdigit():
+        return "-"
+    if not int(value):
+        return "0G"
+    mb = int(value)
+    for suffix, step in (("T", 1024 * 1024), ("G", 1024), ("M", 1)):
+        if mb >= step:
+            v = mb / step
+            return f"{v:.0f}{suffix}" if v == int(v) else f"{v:.1f}{suffix}"
+    return f"{mb}M"
+
+
+def node_state(raw: str) -> Text:
+    """Colour a node state, letting a DRAIN/DOWN/FAIL suffix win over the base state."""
+    base, _, extra = raw.partition("+")
+    style = "red" if extra.startswith(("DRAIN", "DOWN", "FAIL")) else NODE_STYLE.get(base, "")
+    return Text(raw, style=style)
+
+
+def fetch() -> list[dict[str, str]]:
+    """Run `scontrol show node -o` and return every node record.
+
+    Raises:
+        RuntimeError: If scontrol cannot be run or exits non-zero.
+    """
+    try:
+        proc = subprocess.run(["scontrol", "show", "node", "-o"], capture_output=True, text=True)
+    except OSError as e:  # no scontrol on PATH (a compute node, a broken environment)
+        raise RuntimeError(f"cannot run scontrol: {e}") from e
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "scontrol failed")
+    return [d for d in (parse_line(line) for line in proc.stdout.splitlines()) if d.get("NodeName")]
+
+
+def node_rows(nodes: list[dict[str, str]]) -> list[list[Text]]:
+    """Turn scontrol's node records into table cells, plus a TOTAL row.
+
+    Nodes in no partition (the login and storage hosts) cannot take jobs, so they stay out:
+    counting them would inflate the totals with capacity nobody can allocate.
+    """
+    nodes = [d for d in nodes if d.get("Partitions", "").strip() not in ("", "(null)")]
+    rows = []
+    for d in nodes:
+        reason = d.get("Reason", "").strip()
+        if "[" in reason:  # scontrol appends [user@timestamp]; the sentence is what matters
+            reason = reason.split("[")[0].strip()
+        rows.append(
+            [
+                Text(d.get("NodeName", "-")),
+                node_state(d.get("State", "-")),
+                usage_bar(as_int(d.get("CPUAlloc")), as_int(d.get("CPUTot")), f"{d.get('CPUAlloc')}/{d.get('CPUTot')}"),
+                usage_bar(
+                    as_int(d.get("AllocMem")),
+                    as_int(d.get("RealMemory")),
+                    f"{human_mb(d.get('AllocMem'))}/{human_mb(d.get('RealMemory'))}",
+                ),
+                used_bar(d),
+                Text(d.get("CPULoad", "-")),
+                Text(reason or "-"),
+            ]
+        )
+    cpu_alloc = sum(as_int(d.get("CPUAlloc")) for d in nodes)
+    cpu_total = sum(as_int(d.get("CPUTot")) for d in nodes)
+    mem_alloc = sum(as_int(d.get("AllocMem")) for d in nodes)
+    mem_total = sum(as_int(d.get("RealMemory")) for d in nodes)
+    mem_used = sum(as_int(d.get("RealMemory")) - as_int(d.get("FreeMem")) for d in nodes)
+    rows.append(
+        [
+            Text(f"TOTAL {len(nodes)} nodes", style="dim"),
+            Text(""),
+            usage_bar(cpu_alloc, cpu_total, f"{cpu_alloc}/{cpu_total}"),
+            usage_bar(mem_alloc, mem_total, f"{human_mb(str(mem_alloc))}/{human_mb(str(mem_total))}"),
+            usage_bar(mem_used, mem_total, human_mb(str(mem_used))),
+            Text(""),
+            Text(""),
+        ]
+    )
+    return rows
+
+
+def render(rows: list[list[Text]]) -> Table:
+    """Build the node table; bar cells are fixed width, so nothing wraps."""
+    table = Table(show_footer=False, pad_edge=False, header_style="")
+    table.add_column("NODE", no_wrap=True)
+    table.add_column("STATE", no_wrap=True)
+    # bars are fixed width, so pin these columns: only REASON may be shortened
+    table.add_column("CPUS", no_wrap=True, min_width=BAR_WIDTH + 8)
+    table.add_column("MEM", no_wrap=True, min_width=BAR_WIDTH + 14)
+    table.add_column("MEM USED", no_wrap=True, min_width=BAR_WIDTH + 8)
+    table.add_column("LOAD", justify="right", no_wrap=True)
+    table.add_column("REASON", overflow="ellipsis")
+    for row in rows:
+        table.add_row(*row)
+    return table
+
+
+def main() -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # die quietly when piped into head
+    ap = argparse.ArgumentParser(
+        prog="sinfop",
+        description="Cluster node capacity in a Rich table (source: scontrol show node -o).",
+    )
+    ap.add_argument("--json", action="store_true", help="print raw scontrol records as JSON instead of a table")
+    ap.add_argument(
+        "-w",
+        "--watch",
+        nargs="?",
+        const=2.0,
+        type=float,
+        metavar="SEC",
+        help="redraw every SEC seconds (default: 2); space pauses, q quits",
+    )
+    args = ap.parse_args()
+
+    console = Console(stderr=False)
+
+    def body() -> Union[Text, Table]:
+        rows = node_rows(fetch())
+        if len(rows) == 1:  # just the TOTAL row, so the cluster has no schedulable node
+            return Text("No schedulable nodes.", style="dim")
+        return render(rows)
+
+    try:
+        if args.json:
+            print(json.dumps(fetch(), indent=2))
+            return 0
+        if args.watch is not None:
+            return watchui.watch(console, body, args.watch)
+        console.print(body())
+        return 0
+    except RuntimeError as e:
+        console.print(Text(str(e), style="red"))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

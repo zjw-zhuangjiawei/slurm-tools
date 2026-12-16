@@ -1,0 +1,780 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["rich>=13"]
+# ///
+"""squeuep — slurm queue as a Rich table that folds long names instead of breaking layout.
+
+Data comes from `scontrol show job -o` (key=value, 65 fields per job, ~20ms). Columns, output
+format and filtering are command-line options; cluster capacity lives in the sibling sinfop.
+"""
+
+import argparse
+import getpass
+import json
+import re
+import signal
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from typing import Literal, Optional, Union
+
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
+
+import watchui
+
+REASON_MAP = {
+    "Resources": "waiting resources",
+    "Priority": "priority",
+    "Dependency": "dependency",
+    "None": "",
+    "JobHeldUser": "held by user",
+    "JobHeldAdmin": "held by admin",
+    "BeginTime": "waiting start time",
+    "AssociationJobLimit": "assoc job limit",
+    "AssociationResourceLimit": "assoc resource limit",
+    "QOSMaxJobsPerUserLimit": "qos per-user limit",
+    "QOSMaxCpuPerUserLimit": "qos per-user cpus",
+    "QOSMaxGRESPerUser": "qos per-user gpus",
+    "AssocGrpCPUMinutesLimit": "cpu-minute quota",
+    "AssocGrpBillingLimit": "billing quota",
+    "AssocMaxJobsLimit": "assoc job limit",
+    "BadConstraints": "bad constraints",
+    "NodesRequiredForJobAndStep": "not enough nodes",
+    "PartitionNodeLimit": "partition node limit",
+    "PartitionTimeLimit": "partition time limit",
+    "ReqNodeNotAvail": "need specific node",
+    "Reservation": "reservation",
+}
+
+# header, ratio (None = natural width), header style, justification
+Header = tuple[str, Optional[int], str, Literal["left", "right"]]
+
+Row = dict[str, Union[str, Text]]
+
+# key -> Header
+COLUMNS: dict[str, Header] = {
+    "id": ("JOB ID", None, "", "left"),
+    "name": ("JOB NAME", 3, "", "left"),
+    "user": ("USER", None, "", "left"),
+    "state": ("STATE", None, "", "left"),
+    "cpus": ("CPUS", None, "", "right"),
+    "mem": ("MEM", None, "", "right"),
+    "elapsed": ("ELAPSED", None, "", "right"),
+    "limit": ("LIMIT", None, "", "right"),
+    "nodes": ("NODES", None, "", "right"),
+    "reason": ("NODE / REASON", 2, "", "left"),
+    "partition": ("PARTITION", None, "", "left"),
+}
+DEFAULT_COLS = ["id", "name", "user", "state", "cpus", "mem", "elapsed", "limit", "reason"]
+
+STATE_STYLE = {
+    "RUNNING": "green",
+    "PENDING": "yellow",
+    "COMPLETING": "cyan",
+    "CONFIGURING": "cyan",
+    "SUSPENDED": "blue",
+    "FAILED": "red",
+    "TIMEOUT": "red",
+    "NODE_FAIL": "red",
+    "OUT_OF_MEMORY": "red",
+    "CANCELLED": "red",
+}
+
+NOT_STARTED = {"PENDING", "CONFIGURING"}
+
+# -t groups: what people actually ask for ("did it pass", instead of listing four state names)
+STATE_GROUPS = {
+    "ok": {"COMPLETED"},
+    "failed": {"FAILED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL"},
+    "run": {"RUNNING"},
+}
+
+# an array task in one of these gets its own row, so its node and elapsed stay readable
+ACTIVE = {"RUNNING", "COMPLETING", "SUSPENDING", "SUSPENDED"}
+
+# squeue's short codes; prefix matching alone cannot reach CD/NF/OOM/PR/BF/DL/RD/RV
+SHORT_STATE = {
+    "PD": "PENDING",
+    "R": "RUNNING",
+    "CG": "CONFIGURING",
+    "CD": "COMPLETED",
+    "CA": "CANCELLED",
+    "F": "FAILED",
+    "TO": "TIMEOUT",
+    "NF": "NODE_FAIL",
+    "OOM": "OUT_OF_MEMORY",
+    "PR": "PREEMPTED",
+    "BF": "BOOT_FAIL",
+    "DL": "DEADLINE",
+    "S": "SUSPENDED",
+    "ST": "STOPPED",
+    "RD": "RESIZING",
+    "RV": "REVOKED",
+}
+
+# scontrol keeps finished jobs for MinJobAge; them out of the queue view unless -t asks for them
+TERMINAL = {
+    "COMPLETED",
+    "CANCELLED",
+    "FAILED",
+    "TIMEOUT",
+    "NODE_FAIL",
+    "OUT_OF_MEMORY",
+    "PREEMPTED",
+    "BOOT_FAIL",
+    "DEADLINE",
+    "REVOKED",
+}
+
+
+def fmt_job_id(base: str, spec: str, throttle: str) -> Text:
+    """Join an array's base id, task spec and throttle: ('36625', '9-16', '≤8') -> '36625:9-16 ≤8'."""
+    label = f"{base}:{spec}" if spec else base
+    return Text(f"{label} {throttle}".strip())
+
+
+def compress_tasks(tasks: list[int]) -> str:
+    """[9,10,11,12,15] -> '9-12,15'."""
+    parts, i = [], 0
+    while i < len(tasks):
+        j = i
+        while j + 1 < len(tasks) and tasks[j + 1] == tasks[j] + 1:
+            j += 1
+        parts.append(str(tasks[i]) if i == j else f"{tasks[i]}-{tasks[j]}")
+        i = j + 1
+    return ",".join(parts)
+
+
+def dur_secs(raw: str) -> int:
+    """Slurm duration -> seconds; unknown/UNLIMITED sorts as 0."""
+    raw = raw.strip()
+    days = 0
+    if "-" in raw:
+        d, raw = raw.split("-", 1)
+        days = int(d) if d.isdigit() else 0
+    parts = [int(p) for p in raw.split(":") if p.isdigit()]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return ((days * 24 + parts[0]) * 60 + parts[1]) * 60 + parts[2]
+
+
+def queue_age(d: dict[str, str]) -> str:
+    """How long a pending job has been waiting: '~2h30m'; '-' if SubmitTime will not parse."""
+    try:
+        submitted = datetime.fromisoformat(d.get("SubmitTime", ""))
+    except ValueError:
+        return "-"
+    secs = max(int((datetime.now() - submitted).total_seconds()), 0)  # clock skew must not print -1:59:59
+    return "~" + human_dur(f"{secs // 3600}:{secs // 60 % 60:02d}:{secs % 60:02d}")
+
+
+def human_dur(raw: str) -> str:
+    """4:36:02 -> 4h36m, 1-17:28:57 -> 1d17h, 5:29 -> 5m29s."""
+    raw = raw.strip()
+    if raw in ("", "UNLIMITED", "INVALID", "N/A"):
+        return "∞" if raw == "UNLIMITED" else raw
+    days = 0
+    if "-" in raw:
+        d, raw = raw.split("-", 1)
+        days = int(d)
+    parts = [int(p) for p in raw.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    h, m, sec = parts
+    h += days * 24
+    if h >= 24:
+        return f"{h // 24}d{h % 24}h" if h % 24 else f"{h // 24}d"
+    if h:
+        return f"{h}h{m:02d}m" if m else f"{h}h"
+    if m:
+        return f"{m}m{sec:02d}s"
+    return f"{sec}s"
+
+
+def raw_mem(d: dict[str, str]) -> str:
+    """The job's memory request as scontrol wrote it ('128G', '4000M', '4000'), or '' when none."""
+    mem = d.get("MinMemoryNode", "0")
+    if mem not in ("0", "", "N/A", "(null)"):
+        return mem
+    # per-CPU request; the unit is not always present ("4000M" and "4000" both happen,
+    # bare means MB), so multiply the number and keep whatever unit came with it
+    per_cpu = re.match(r"^(\d+)([KMGT]?)$", d.get("MinMemoryCPU", "0").strip().upper())
+    cpus = d.get("NumCPUs", "1")
+    if per_cpu:
+        return f"{int(per_cpu.group(1)) * (int(cpus) if cpus.isdigit() else 1)}{per_cpu.group(2) or 'M'}"
+    return ""
+
+
+def mem_mb(d: dict[str, str]) -> int:
+    """The job's memory request in MB, for summing; unknown counts as 0."""
+    m = re.match(r"^(\d+)([KMGT])$", raw_mem(d).strip().upper())
+    if not m:
+        return 0
+    return int(int(m.group(1)) * {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}[m.group(2)])
+
+
+def fmt_mem(raw: str) -> str:
+    """'32768M' -> '32G', '1024K' -> '1M', '64G' -> '64G', '0'/'N/A' -> '-'."""
+    raw = raw.strip()
+    if raw in ("", "0", "0M", "N/A", "None", "(null)"):
+        return "-"
+    m = re.match(r"^(\d+)([KMGT])$", raw.upper())
+    if not m:
+        return raw
+    n, unit = int(m.group(1)), m.group(2)
+    mb = n * {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}[unit]
+    for suffix, step in (("T", 1024 * 1024), ("G", 1024), ("M", 1)):
+        if mb >= step:
+            v = mb / step
+            return f"{v:.0f}{suffix}" if v == int(v) else f"{v:.1f}{suffix}"
+    return f"{n}{unit}"
+
+
+def fmt_reason(raw: str) -> Text:
+    r = raw.strip()
+    if r.startswith("(") and r.endswith(")"):
+        r = r[1:-1]
+    if r.startswith("ReqNodeNotAvail"):
+        nodes = r.split(":", 1)[1] if ":" in r else ""
+        return Text(f"need node {nodes}".strip(), style="yellow")
+    if r in REASON_MAP:
+        txt = REASON_MAP[r]
+        return Text(txt, style="yellow" if txt else "dim")
+    return Text(r, style="dim")
+
+
+def parse_line(line: str) -> dict[str, str]:
+    """Parse one `scontrol show job -o` line into a dict.
+
+    Tokens without '=' belong to the previous value: scontrol leaves spaces unquoted,
+    so SubmitLine comes back split across many tokens.
+    """
+    out, key = {}, None
+    for tok in line.split():
+        if "=" in tok:
+            key, val = tok.split("=", 1)
+            out[key] = val
+        elif key:
+            out[key] += " " + tok
+    return out
+
+
+def job_row(d: dict[str, str]) -> Row:
+    """Build one displayable row (keyed by COLUMNS) from an scontrol record."""
+    jid = d.get("JobId", "")
+    base, _, task = jid.partition("_")
+    user = d.get("UserId", "").split("(")[0]
+    state = d.get("JobState", "")
+    nodelist = d.get("NodeList", "")
+    node = fmt_reason(d.get("Reason", "")) if nodelist in ("", "(null)", "None") else Text(nodelist)
+
+    mem = raw_mem(d)
+
+    row: Row = {
+        "id": fmt_job_id(base, task, ""),
+        "name": Text(d.get("JobName", "")),
+        "user": user,
+        "state": Text(state, style=STATE_STYLE.get(state, "")),
+        "cpus": d.get("NumCPUs", "-"),
+        "mem": fmt_mem(mem),
+        "elapsed": queue_age(d) if state in NOT_STARTED else human_dur(d.get("RunTime", "")),
+        "limit": human_dur(d.get("TimeLimit", "")),
+        "nodes": d.get("NumNodes", "-"),
+        "reason": node,
+        "partition": d.get("Partition", "-"),
+    }
+    return row
+
+
+def array_id(d: dict[str, str]) -> tuple[str, str]:
+    """Split a record's id into (base id, task spec).
+
+    This slurm reports an array task as its own JobId plus ArrayJobId/ArrayTaskId
+    (37352 + 37350 + "3"); older/other configs put the task in JobId as "37350_3".
+    A pending array that has not expanded yet comes as ArrayTaskId="0-31%6": the range
+    with a %throttle suffix.
+    """
+    base, _, task = d.get("JobId", "").partition("_")
+    if d.get("ArrayJobId"):
+        return d["ArrayJobId"], d.get("ArrayTaskId", "").split("%")[0] or task
+    return base, task
+
+
+def group_arrays(jobs: list[dict[str, str]]) -> list[list[dict[str, str]]]:
+    """Group records by array base id, first-seen order first; a plain job is a group of one."""
+    groups: dict[str, list[dict[str, str]]] = {}
+    for d in jobs:
+        groups.setdefault(array_id(d)[0], []).append(d)
+    return list(groups.values())
+
+
+def merge_specs(specs: list[str]) -> str:
+    """Merge task specs: all numeric -> '9-12,15', mixed -> '9,10-15' (sorted by number, not by text)."""
+    numbers = [int(s) for s in specs if s.isdigit()]
+    if len(numbers) == len(specs):
+        return compress_tasks(sorted(numbers))
+    return ",".join(sorted(set(specs), key=spec_number))
+
+
+def spec_number(spec: str) -> int:
+    """Sort key for a task spec: the number it starts with ('10-15' -> 10)."""
+    match = re.match(r"\d+", spec)
+    return int(match.group()) if match else 1 << 30
+
+
+def task_number(d: dict[str, str]) -> int:
+    """Sort key for array tasks; a range spec (an unexpanded array) sorts last."""
+    spec = array_id(d)[1]
+    return int(spec) if spec.isdigit() else 1 << 30
+
+
+def group_rows(group: list[dict[str, str]]) -> list[Row]:
+    """Turn one array group into rows: every active task its own, the rest share one.
+
+    Tasks that have not started come as a single record whose ArrayTaskId is a range
+    ("4-15"), so they collapse for free; finished tasks are merged into one row too.
+    """
+    base, spec = array_id(group[0])
+    if not spec:  # not an array
+        return [job_row(group[0])]
+
+    rows = []
+    for d in sorted((d for d in group if d.get("JobState") in ACTIVE), key=task_number):
+        row = job_row(d)
+        row["id"] = fmt_job_id(base, array_id(d)[1], "")
+        rows.append(row)
+
+    rest = [d for d in group if d.get("JobState") not in ACTIVE]
+    if rest:
+        spec = merge_specs([array_id(d)[1] for d in rest if array_id(d)[1]])
+        thr = rest[0].get("ArrayTaskThrottle", "")
+        row = job_row(rest[0])
+        # the throttle says nothing about a lone task, only about a range of them
+        throttled = "-" in spec or len(rest) > 1
+        row["id"] = fmt_job_id(base, spec, f"\u2264{thr}" if thr not in ("", "0") and throttled else "")
+        states = {d.get("JobState", "") for d in rest}
+        state = states.pop() if len(states) == 1 else "MIXED"
+        row["state"] = Text(state, style=STATE_STYLE.get(state, "magenta" if state == "MIXED" else ""))
+        started = [d.get("RunTime", "") for d in rest if d.get("JobState") not in NOT_STARTED]
+        row["elapsed"] = human_dur(max(started, key=dur_secs)) if started else queue_age(rest[0])
+        rows.append(row)
+    return rows
+
+
+def matches(d: dict[str, str], args: argparse.Namespace, hide_terminal: bool = True) -> bool:
+    users = split_csv(args.user)
+    if users and "all" not in users and d.get("UserId", "").split("(")[0] not in users:
+        return False
+    jobs = split_csv(args.job)  # arrays match on their base id
+    states = split_csv(args.state)
+    st = d.get("JobState", "")
+    if states:
+        # -t accepts a group (ok/failed/run), a full name, a prefix (C) or squeue's short code (CD)
+        if not any(
+            st == s
+            or st.startswith(s.upper())
+            or st == SHORT_STATE.get(s.upper())
+            or st in STATE_GROUPS.get(s.lower(), set())
+            for s in states
+        ):
+            return False
+    elif hide_terminal and st in TERMINAL and not jobs:  # -j names a job, so show it even once it is finished
+        return False
+    parts = split_csv(args.partition)
+    if parts and d.get("Partition", "") not in parts:
+        return False
+    if args.name and args.name.lower() not in d.get("JobName", "").lower():
+        return False
+    return not jobs or array_id(d)[0] in jobs
+
+
+def split_csv(raw: Optional[str]) -> list[str]:
+    """Comma-separated option value -> list of non-empty strings."""
+    return [x.strip() for x in raw.split(",") if x.strip()] if raw else []
+
+
+def fetch() -> list[dict[str, str]]:
+    """Run `scontrol show job -o` and return every job record it printed.
+
+    Raises:
+        RuntimeError: If scontrol cannot be run or exits non-zero.
+    """
+    try:
+        proc = subprocess.run(["scontrol", "show", "job", "-o"], capture_output=True, text=True)
+    except OSError as e:  # no scontrol on PATH (a compute node, a broken environment)
+        raise RuntimeError(f"cannot run scontrol: {e}") from e
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "scontrol failed")
+    return [d for d in (parse_line(line) for line in proc.stdout.splitlines()) if d.get("JobId")]
+
+
+def group_key(group: list[dict[str, str]]) -> tuple[int, str, str]:
+    """Active arrays first, then waiting ones oldest submission first, then terminal ones."""
+    states = {d.get("JobState", "") for d in group}
+    rank = 0 if states & (ACTIVE | {"CONFIGURING"}) else 1 if states & NOT_STARTED else 2
+    return rank, group[0].get("SubmitTime", ""), array_id(group[0])[0].zfill(9)
+
+
+def table_rows(jobs: list[dict[str, str]], args: argparse.Namespace) -> list[Row]:
+    """Filter and flatten to rows.
+
+    Filtering happens per array, not per record: an array shows up if any of its tasks
+    matches, and then shows every task that matches, so "37150:1" can never imply that
+    37150 has only one task.
+    """
+    rows = []
+    for group in sorted(group_arrays(jobs), key=group_key):
+        kept = [d for d in group if matches(d, args)]
+        if kept:
+            rows.extend(group_rows(kept))
+    return rows
+
+
+def render(rows: list[Row], cols: list[str]) -> Table:
+    """Build the table: short columns keep their natural width, ratio columns fold."""
+    table = Table(show_footer=False, expand=cols == DEFAULT_COLS, pad_edge=False, header_style="")
+    for key in cols:
+        header, ratio, style, justify = COLUMNS[key]
+        if ratio:
+            table.add_column(header, ratio=ratio, overflow="fold", header_style=style)
+        else:
+            table.add_column(header, no_wrap=True, overflow="ellipsis", justify=justify, header_style=style)
+    for row in rows:
+        table.add_row(*[row[key] for key in cols])
+    return table
+
+
+# per-user snapshot columns: key -> (header, justify)
+USER_COLS: list[tuple[str, str, Literal["left", "right"]]] = [
+    ("user", "USER", "left"),
+    ("running", "RUNNING", "right"),
+    ("pending", "PENDING", "right"),
+    ("cpus", "CPUS", "right"),
+    ("mem", "MEM", "right"),
+]
+
+
+# --- timeline (sacct Gantt) ------------------------------------------------------------
+
+SACCT_COLOUR = {
+    "COMPLETED": "color(78)",
+    "RUNNING": "color(45)",
+    "PENDING": "color(244)",
+    "FAILED": "color(203)",
+    "CANCELLED": "color(209)",
+    "TIMEOUT": "color(203)",
+    "OUT_OF_MEMORY": "color(203)",
+    "NODE_FAIL": "color(203)",
+}
+
+SACCT_TAG = {
+    "COMPLETED": "ok",
+    "RUNNING": "run",
+    "FAILED": "FAIL",
+    "CANCELLED": "CANCEL",
+    "TIMEOUT": "TIMEOUT",
+    "OUT_OF_MEMORY": "OOM",
+}
+
+
+def parse_ts(raw: str) -> Optional[datetime]:
+    """sacct's Start/Submit timestamps, or None for 'Unknown'/garbage."""
+    try:
+        return datetime.strptime(raw[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+
+
+def fmt_hours(hours: float) -> str:
+    """Compact CPU-hours count: 950, 2.1k."""
+    return f"{hours / 1000:.1f}k" if hours >= 1000 else f"{hours:.0f}"
+
+
+def fmt_span(secs: int) -> str:
+    """A duration in as few units as possible: '45m', '13h', '2d4h'."""
+    minutes = secs // 60
+    if minutes < 1:
+        return "<1m"
+    if minutes < 60:
+        return f"{minutes}m"
+    days, hours = divmod(minutes // 60, 24)
+    return f"{days}d{hours}h" if days else f"{hours}h"
+
+
+def sacct_fetch(since: datetime) -> list[dict[str, str]]:
+    """Run `sacct` for jobs that started since `since`, shaped like scontrol records so matches() works.
+
+    Raises:
+        RuntimeError: If sacct cannot be run or exits non-zero.
+    """
+    fields = "JobID,User,AllocCPUS,Partition,JobName,State,ElapsedRaw,Start,Submit"
+    try:
+        proc = subprocess.run(
+            ["sacct", "-a", "-X", "-S", since.strftime("%Y-%m-%dT%H:%M:%S"), "-P", "-n", "-o", fields],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as e:
+        raise RuntimeError(f"cannot run sacct: {e}") from e
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "sacct failed")
+    out: list[dict[str, str]] = []
+    for line in proc.stdout.splitlines():
+        f = line.split("|")
+        if len(f) < 9 or not parse_ts(f[7]) or not f[2].isdigit() or not f[6].isdigit():
+            continue
+        state = f[5].strip().split()[0] if f[5].strip() else ""
+        out.append(
+            {
+                "JobId": f[0].strip(),
+                "UserId": f[1].strip(),
+                "NumCPUs": f[2],
+                "Partition": f[3].strip(),
+                "JobName": f[4].strip(),
+                "JobState": state,
+                "ElapsedRaw": f[6],
+                "Start": f[7][:19],
+                "Submit": f[8][:19] if parse_ts(f[8]) else "",
+            }
+        )
+    return out
+
+
+def render_timeline(jobs: list[dict[str, str]], lo: datetime, hi: datetime, width: int, limit: int) -> list[Text]:
+    """One row per job, time across: `░` while queued, `█` while running, colour = state."""
+    span = max((hi - lo).total_seconds(), 1.0)
+    live: list[tuple[dict[str, str], datetime, int]] = []
+    for d in jobs:
+        begun = parse_ts(d.get("Start", ""))
+        secs = int(d.get("ElapsedRaw", "0") or 0)
+        if begun and secs > 0 and begun < hi and begun + timedelta(seconds=secs) > lo:
+            live.append((d, begun, secs))
+    if not live:
+        return [Text("No jobs in this window.", style="dim")]
+    # running first so a busy array cannot push the interesting rows out of the table
+    live.sort(key=lambda t: (t[0].get("JobState") != "RUNNING", -int(t[0]["NumCPUs"]) * t[2], t[1]))
+    shown = sorted(live[:limit], key=lambda t: t[1])
+
+    def column(when: datetime) -> int:
+        return max(0, min(width - 1, int((when - lo).total_seconds() / span * width)))
+
+    cells = [" "] * (29 + width)
+    for tick in range(5):
+        label = (lo + timedelta(seconds=span * tick / 4)).strftime("%H:%M")
+        at = 29 + min(width - len(label), int(width * tick / 4))
+        cells[at : at + len(label)] = label
+    axis = Text("".join(cells), style="dim")
+
+    lines = [axis]
+    total = 0.0
+    for d, begun, secs in shown:
+        total += int(d["NumCPUs"]) * secs / 3600
+        name = d.get("JobName", "")
+        name = name if len(name) <= 14 else name[:13] + "…"
+        row = Text(f"{d.get('JobId', ''):<10}{name:<14}{d['NumCPUs']:>3}c ")
+        queued_at = parse_ts(d.get("Submit", ""))
+        begin_col = column(begun)
+        end_col = max(begin_col + 1, column(begun + timedelta(seconds=secs)) + 1)
+        queued_col = min(column(queued_at), begin_col) if queued_at and queued_at > lo else begin_col
+        state = d.get("JobState", "")
+        row.append(" " * queued_col)
+        row.append("░" * (begin_col - queued_col), style="color(237)")
+        row.append("█" * (end_col - begin_col), style=SACCT_COLOUR.get(state, "color(141)"))
+        row.append(f" {fmt_span(secs)} ", style="dim")
+        row.append(
+            SACCT_TAG.get(state, state[:6].lower() or "-"),
+            style="dim" if state == "COMPLETED" else SACCT_COLOUR.get(state, "color(141)"),
+        )
+        lines.append(row)
+
+    lines += [
+        axis,
+        Text(
+            f"     {len(shown)} of {len(live)} jobs, {fmt_hours(total)} CPU-hours (░ queued, █ colour = state)",
+            style="dim",
+        ),
+    ]
+    return lines
+
+
+def timeline(console: Console, args: argparse.Namespace) -> int:
+    """Print the Gantt for jobs active in the last args.timeline hours (mine unless -u/-m says otherwise)."""
+    hi = datetime.now()
+    lo = hi - timedelta(hours=args.timeline)
+    if not split_csv(args.user):  # default to my own jobs
+        args.user = getpass.getuser()
+    try:
+        jobs = sacct_fetch(lo)
+    except RuntimeError as e:
+        console.print(Text(str(e), style="red"))
+        return 1
+    jobs = [d for d in jobs if matches(d, args, hide_terminal=False)]
+    if args.json:
+        print(json.dumps(jobs, indent=2))
+        return 0
+    for line in render_timeline(jobs, lo, hi, max(20, console.width - 39), max(1, args.rows)):
+        console.print(line)
+    return 0
+
+
+def user_rows(jobs: list[dict[str, str]]) -> list[Row]:
+    """Per-user snapshot: running tasks hold CPUs and memory, pending ones are only demand."""
+    agg: dict[str, list[int]] = {}  # user -> [running, pending, cpus, mem_mb]
+    for d in jobs:
+        state = d.get("JobState", "")
+        running = state in ACTIVE
+        if not running and state not in NOT_STARTED:
+            continue
+        n = agg.setdefault(d.get("UserId", "").split("(")[0], [0, 0, 0, 0])
+        n[0 if running else 1] += 1
+        if running:
+            cpus = d.get("NumCPUs", "")
+            n[2] += int(cpus) if cpus.isdigit() else 0
+            n[3] += mem_mb(d)
+    rows: list[Row] = []
+    cpus_total, mem_total = 0, 0
+    for user, (n_run, n_pend, n_cpus, n_mem) in sorted(agg.items(), key=lambda kv: (-kv[1][2], -kv[1][3], kv[0])):
+        cells: Row = {
+            "user": user,
+            "running": str(n_run),
+            "pending": str(n_pend),
+            "cpus": str(n_cpus),
+            "mem": fmt_mem(f"{n_mem}M"),
+        }
+        rows.append(cells)
+        cpus_total, mem_total = cpus_total + n_cpus, mem_total + n_mem
+    if rows:
+        users = f"TOTAL {len(rows)} user" + ("s" if len(rows) > 1 else "")
+        rows.append(
+            {
+                "user": Text(users, style="dim"),
+                "running": "",
+                "pending": "",
+                "cpus": str(cpus_total),
+                "mem": fmt_mem(f"{mem_total}M"),
+            }
+        )
+    return rows
+
+
+def render_users(rows: list[Row]) -> Table:
+    """Build the per-user table; every column keeps its natural width."""
+    table = Table(show_footer=False, pad_edge=False, header_style="")
+    for _, header, justify in USER_COLS:
+        table.add_column(header, no_wrap=True, justify=justify)
+    for row in rows:
+        table.add_row(*[row[key] for key, _, _ in USER_COLS])
+    return table
+
+
+def watch(console: Console, cols: list[str], args: argparse.Namespace) -> int:
+    """Redraw every args.watch seconds; space pauses the redraw, q quits."""
+
+    def body() -> Union[Text, Table]:
+        if args.group:
+            rows = user_rows([d for d in fetch() if matches(d, args)])
+            return render_users(rows) if rows else Text("No jobs in queue.", style="dim")
+        rows = table_rows(fetch(), args)
+        return render(rows, cols) if rows else Text("No jobs in queue.", style="dim")
+
+    return watchui.watch(console, body, args.watch)
+
+
+def main() -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # die quietly when piped into head
+    ap = argparse.ArgumentParser(
+        prog="squeuep",
+        description="Slurm queue in a fold-friendly Rich table (source: scontrol show job -o).",
+    )
+    ap.add_argument(
+        "-c",
+        "--columns",
+        help="comma-separated columns: " + ", ".join(COLUMNS) + f" (default: {','.join(DEFAULT_COLS)})",
+    )
+    ap.add_argument("-u", "--user", help="only these users (comma-separated)")
+    ap.add_argument("-m", "--me", action="store_true", help="only my own jobs (adds $USER to --user)")
+    ap.add_argument("-t", "--state", help="only these states, prefix ok: PD,R,CG (comma-separated)")
+    ap.add_argument("-p", "--partition", help="only these partitions (comma-separated)")
+    ap.add_argument("-n", "--name", help="only jobs whose name contains this (case-insensitive)")
+    ap.add_argument("-j", "--job", help="only these job ids (comma-separated, arrays by base id)")
+    ap.add_argument(
+        "-w",
+        "--watch",
+        nargs="?",
+        const=2,
+        type=float,
+        metavar="SEC",
+        help="redraw every SEC seconds (default 2) until Ctrl-C",
+    )
+    ap.add_argument(
+        "-g",
+        "--group",
+        action="store_true",
+        help="per-user totals (running CPUs/memory + pending count) instead of a job list",
+    )
+    ap.add_argument(
+        "--timeline",
+        nargs="?",
+        const=24,
+        type=float,
+        metavar="HOURS",
+        help="Gantt of jobs from sacct instead of the live table (default: last 24 hours, my jobs)",
+    )
+    ap.add_argument("-r", "--rows", type=int, default=16, metavar="N", help="with --timeline, how many jobs to list")
+    ap.add_argument("--json", action="store_true", help="print raw scontrol records as JSON instead of a table")
+    args = ap.parse_args()
+
+    if args.me:  # union with -u when both are given
+        args.user = ",".join(filter(None, [args.user, getpass.getuser()]))
+
+    console = Console(stderr=False)
+    if args.timeline:
+        return timeline(console, args)
+    cols = split_csv(args.columns) or DEFAULT_COLS
+    bad = [c for c in cols if c not in COLUMNS]
+    if bad:
+        console.print(Text(f"unknown column(s): {', '.join(bad)}", style="red"))
+        console.print(Text("valid: " + ", ".join(COLUMNS), style="dim"))
+        return 2
+
+    if args.json:
+        try:
+            jobs = [d for d in fetch() if matches(d, args)]
+        except RuntimeError as e:
+            console.print(Text(str(e), style="red"))
+            return 1
+        print(json.dumps(jobs, indent=2))
+        return 0
+
+    if args.watch:
+        return watch(console, cols, args)
+
+    if args.group:
+        try:
+            rows = user_rows([d for d in fetch() if matches(d, args)])
+        except RuntimeError as e:
+            console.print(Text(str(e), style="red"))
+            return 1
+        if not rows:
+            console.print("[dim]No jobs in queue.[/dim]")
+            return 0
+        console.print(render_users(rows))
+        return 0
+
+    try:
+        rows = table_rows(fetch(), args)
+    except RuntimeError as e:
+        console.print(Text(str(e), style="red"))
+        return 1
+    if not rows:
+        console.print("[dim]No jobs in queue.[/dim]")
+        return 0
+    console.print(render(rows, cols))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

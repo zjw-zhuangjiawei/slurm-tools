@@ -1,0 +1,477 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["rich>=13"]
+# ///
+"""susage — slurm usage: a GitHub-style calendar of daily CPU-hours, and the fair-share table.
+
+Default view is the calendar (whole cluster, or just `-u` users); `-s` switches to `sshare`.
+"""
+
+import argparse
+import json
+import signal
+import subprocess
+import sys
+from datetime import date, datetime, time, timedelta
+from typing import Literal, NamedTuple, Optional
+
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
+
+SHARE_COLS = ["account", "user", "shares", "effective", "fairshare", "raw"]  # sshare column order
+
+# GitHub's contribution greens as 256-palette entries, light to dark: hex colours degrade to
+# white/black on a 16-colour terminal, these degrade to plain greens instead.
+EMPTY = "color(237)"
+GREEN = ["color(120)", "color(78)", "color(35)", "color(28)"]
+
+# a day is 3 columns of block, 2 of bar+gap, or a 4-column number
+CELL_W = {"block": 3, "bar": 2, "num": 4}
+RAMP = ["▁", "▂", "▄", "▆", "█"]
+INDENT = "     "
+
+
+def run(cmd: list[str]) -> list[str]:
+    """Run a slurm client and return its stdout lines.
+
+    Raises:
+        RuntimeError: If the binary cannot be run or exits non-zero.
+    """
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as e:  # not a slurm node, or a broken PATH
+        raise RuntimeError(f"cannot run {cmd[0]}: {e}") from e
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"{cmd[0]} failed")
+    return proc.stdout.splitlines()
+
+
+def fmt_hours(hours: float) -> str:
+    """CPU-hours for a caption: '7', '942', '1.2k', '29.8k'."""
+    return f"{hours:.0f}" if hours < 1000 else f"{hours / 1000:.1f}k"
+
+
+def fmt_raw(raw: str) -> str:
+    """sshare's RawUsage (a weighted unit count, not CPU-hours) in a readable width."""
+    if not raw.strip().isdigit():
+        return "-"
+    n = int(raw)
+    for suffix, step in (("G", 10**9), ("M", 10**6), ("k", 10**3)):
+        if n >= step:
+            return f"{n / step:.1f}{suffix}"
+    return str(n)
+
+
+def fetch_share() -> list[dict[str, str]]:
+    """User rows from `sshare -a -P`, carrying their account's cluster-wide share and usage.
+
+    The account rows (no user) are where the cluster-level numbers live: a user row's NormShares is
+    normalised inside its own account, so it is 1.000 for a one-user account and says nothing useful.
+    """
+    accounts: dict[str, dict[str, str]] = {}
+    users: list[dict[str, str]] = []
+    for line in run(["sshare", "-a", "-P", "-n", "-o", "Account,User,NormShares,EffectvUsage,FairShare,RawUsage"]):
+        f = line.split("|")
+        if len(f) < 6:
+            continue
+        row = dict(zip(SHARE_COLS, [x.strip() for x in f[:6]]))
+        if row["user"]:
+            users.append(row)
+        else:
+            accounts[row["account"]] = row
+    for row in users:
+        account = accounts.get(row["account"])
+        if account:
+            row["shares"], row["effective"] = account["shares"], account["effective"]
+    return users
+
+
+def ratio_of(row: dict[str, str]) -> float:
+    """Usage divided by entitlement: 1.0 means exactly on share, 8.6 means eight times over it."""
+    try:
+        shares, used = float(row["shares"]), float(row["effective"])
+    except ValueError:
+        return 0.0
+    return used / shares if shares else 0.0
+
+
+def bar(fraction: float, width: int = 14) -> Text:
+    """A fixed-width proportional bar for a 0..1 value."""
+    filled = max(1, round(min(fraction, 1.0) * width)) if fraction > 0 else 0
+    filled = min(width, filled)
+    return Text("█" * filled, style="color(78)") + Text("░" * (width - filled), style="color(237)")
+
+
+class Job(NamedTuple):
+    """One accounting record; `secs` is wall time, so CPU-hours = cpus * secs / 3600."""
+
+    user: str
+    cpus: int
+    start: datetime
+    secs: int
+    state: str = ""
+
+    def hours(self) -> float:
+        """CPU-hours this job consumed over its whole run."""
+        return self.cpus * self.secs / 3600
+
+    def clip(self, lo: datetime, hi: datetime) -> float:
+        """CPU-hours consumed inside [lo, hi) — how an hour bucket or a single day is measured."""
+        begin = max(self.start, lo)
+        finish = min(self.start + timedelta(seconds=self.secs), hi)
+        return max(0.0, (finish - begin).total_seconds()) * self.cpus / 3600
+
+
+def parse_time(raw: str) -> Optional[datetime]:
+    """sacct's `Start`/`Submit` timestamps, or None for 'Unknown'/garbage."""
+    try:
+        return datetime.strptime(raw[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+
+
+def fetch_jobs(since: datetime) -> list[Job]:
+    """Accounting records that began at or after `since`, from sacct."""
+    start_arg = since.strftime("%Y-%m-%dT%H:%M:%S")
+    jobs: list[Job] = []
+    fields = "User,AllocCPUS,ElapsedRaw,Start,State"
+    for line in run(["sacct", "-a", "-X", "-S", start_arg, "-P", "-n", "-o", fields]):
+        f = line.split("|")
+        if len(f) < 4:
+            continue
+        user, cpus, secs = f[0].strip(), f[1], f[2]
+        begun = parse_time(f[3])
+        if not (cpus.isdigit() and secs.isdigit() and begun):
+            continue
+        state = f[4].strip().split()[0] if len(f) > 4 and f[4].strip() else ""
+        jobs.append(Job(user, int(cpus), begun, int(secs), state))
+    return jobs
+
+
+def day_usage(jobs: list[Job], only: list[str], since: date) -> dict[str, dict[str, float]]:
+    """CPU-hours per user per calendar day; each job is split across the days it actually spans.
+
+    A job that began before the window contributes only its in-window part, so one long-lived job can no
+    longer dump weeks of machine time onto a single square.
+    """
+    today = datetime.now().date()
+    usage: dict[str, dict[str, float]] = {}
+    for job in jobs:
+        if only and job.user not in only:
+            continue
+        first = max(job.start.date(), since)
+        last = min((job.start + timedelta(seconds=job.secs)).date(), today)
+        day = first
+        while day <= last:
+            midnight = datetime.combine(day, time())
+            spent = job.clip(midnight, midnight + timedelta(days=1))
+            if spent > 0:
+                per_day = usage.setdefault(job.user, {})
+                key = day.isoformat()
+                per_day[key] = per_day.get(key, 0.0) + spent
+            day += timedelta(days=1)
+    return usage
+
+
+def day_series(usage: dict[str, dict[str, float]], only: list[str]) -> dict[str, float]:
+    """Total CPU-hours per date across the selected users (empty days are absent)."""
+    series: dict[str, float] = {}
+    for user, per_day in usage.items():
+        if only and user not in only:
+            continue
+        for day, hours in per_day.items():
+            series[day] = series.get(day, 0.0) + hours
+    return series
+
+
+def day_buckets(jobs: list[Job], day: date, only: list[str]) -> tuple[list[float], dict[str, float]]:
+    """CPU-hours per hour of `day` and per user of `day`, splitting jobs across the boundaries they cross."""
+    midnight = datetime.combine(day, time())
+    next_day = midnight + timedelta(days=1)
+    hours = [0.0] * 24
+    users: dict[str, float] = {}
+    for job in jobs:
+        if only and job.user not in only:
+            continue
+        spent = job.clip(midnight, next_day)
+        if spent <= 0:
+            continue
+        users[job.user] = users.get(job.user, 0.0) + spent
+        for h in range(24):
+            hours[h] += job.clip(midnight + timedelta(hours=h), midnight + timedelta(hours=h + 1))
+    return hours, users
+
+
+def num_text(hours: float) -> str:
+    """At most 3 characters, so a cell stays a fixed width: '8', '345', '1k', '12k'."""
+    return (f"{hours:.0f}" if hours < 1000 else f"{hours / 1000:.0f}k")[:3]
+
+
+def cell(style: str, hours: float, lvl: int) -> Text:
+    """One day: solid block, height ramp, or the hours themselves; empty days stay neutral grey."""
+    colour = EMPTY if lvl == 0 else GREEN[lvl - 1]
+    if style == "num":
+        return Text(("·" if lvl == 0 else num_text(hours)).rjust(3) + " ", style="dim" if lvl == 0 else colour)
+    if style == "bar":
+        return Text(RAMP[lvl] + " ", style=colour)
+    return Text("██ ", style=colour)
+
+
+def thresholds(series: dict[str, float]) -> list[float]:
+    """Quartiles of the non-empty days, so the four greens spread over what this cluster actually does."""
+    values = sorted(v for v in series.values() if v > 0)
+    if not values:
+        return [0.0, 0.0, 0.0]
+    return [values[min(len(values) - 1, int(len(values) * q))] for q in (0.25, 0.5, 0.75)]
+
+
+def level(hours: float, cuts: list[float]) -> int:
+    """0 for an empty day, else 1..4 by the quartile cuts."""
+    if hours <= 0:
+        return 0
+    return next((i for i, cut in enumerate(cuts, start=1) if hours <= cut), 4)
+
+
+def render_calendar(series: dict[str, float], days: int, label: str, style: str) -> list[Text]:
+    """A GitHub-style grid: weeks across, Mon..Sun down, one cell per day coloured by its CPU-hours."""
+    today = datetime.now().date()
+    first = today - timedelta(days=days - 1)
+    monday = first - timedelta(days=first.weekday())
+    weeks: list[list[date]] = []
+    week_start = monday
+    while week_start <= today:
+        weeks.append([week_start + timedelta(days=i) for i in range(7)])
+        week_start += timedelta(days=7)
+    cuts = thresholds(series)
+    width = CELL_W[style]
+
+    # month labels sit on the header line at their week's column; skip one only if it cannot fit
+    head = list(INDENT.ljust(len(INDENT) + len(weeks) * width))
+    last_month: Optional[int] = None
+    free_from = len(INDENT)
+    for i, week in enumerate(weeks):
+        month = week[0].month
+        if month == last_month:
+            continue
+        last_month = month
+        offset = len(INDENT) + i * width
+        if offset >= free_from:
+            for k, ch in enumerate(week[0].strftime("%b")):
+                head[offset + k] = ch
+            free_from = offset + 3
+    lines = [Text("".join(head), style="dim")]
+
+    names = ["Mon", "", "Wed", "", "Fri", "", ""]
+    for weekday in range(7):
+        row = Text(names[weekday].ljust(5))
+        for week in weeks:
+            day = week[weekday]
+            if day < first or day > today:
+                row.append(" " * width)
+                continue
+            hours = series.get(day.isoformat(), 0.0)
+            row.append(cell(style, hours, level(hours, cuts)))
+        lines.append(row)
+
+    legend = Text(INDENT + "Less ", style="dim")
+    for lvl, sample in enumerate([0.0] + cuts + [max(series.values(), default=0.0)]):
+        legend.append(cell(style, sample, lvl))
+    legend.append("More", style="dim")
+    lines += [
+        Text(f"{INDENT}{fmt_hours(sum(series.values()))} CPU-hours in the last {days} days ({label})", style="dim"),
+        legend,
+    ]
+    return lines
+
+
+def render_day(hours: list[float], users: dict[str, float], day: date, label: str, style: str) -> list[Text]:
+    """One day at hour resolution: 24 heat cells, then a bar per user so the day has a who as well as a when."""
+    cuts = thresholds({str(h): v for h, v in enumerate(hours)})
+    width = CELL_W[style]
+    strip = Text(INDENT)
+    for value in hours:
+        strip.append(cell(style, value, level(value, cuts)))
+    ticks = Text(INDENT)
+    for h in range(24):
+        if h % 3 == 0:
+            label = str(h)
+            ticks.append(label + " " * (width - len(label)))
+        else:
+            ticks.append(" " * width)
+    lines = [Text(day.strftime("%a %Y-%m-%d"), style="bold"), strip, ticks]
+
+    peak = max(users.values(), default=0.0)
+    bar_width = 30
+    lines.append(Text(""))
+    for user in sorted(users, key=lambda u: (-users[u], u))[:12]:
+        filled = max(1, round(users[user] / peak * bar_width)) if peak else 0
+        row = Text(f"{user:<10}")
+        row.append("█" * filled, style=GREEN[2])
+        row.append("░" * (bar_width - filled), style="color(237)")
+        row.append(f" {fmt_hours(users[user])}", style="dim")
+        lines.append(row)
+
+    legend = Text(INDENT + "Less ", style="dim")
+    for lvl, sample in enumerate([0.0] + cuts + [max(hours, default=0.0)]):
+        legend.append(cell(style, sample, lvl))
+    legend.append("More", style="dim")
+    return lines + [
+        Text(""),
+        Text(f"{INDENT}{fmt_hours(sum(hours))} CPU-hours on this day ({label})", style="dim"),
+        legend,
+    ]
+
+
+FAILED_STATES = {"FAILED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL"}
+STATE_GROUPS = {"ok": {"COMPLETED"}, "failed": FAILED_STATES, "run": {"RUNNING"}}
+SHORT_STATES = {
+    "CD": "COMPLETED",
+    "F": "FAILED",
+    "R": "RUNNING",
+    "CA": "CANCELLED",
+    "TO": "TIMEOUT",
+    "OOM": "OUT_OF_MEMORY",
+    "PD": "PENDING",
+}
+
+
+def job_ok(job: Job, wanted: list[str]) -> bool:
+    """True when the job passes the --state filter (or there is no filter)."""
+    return not wanted or state_matches(job.state, wanted)
+
+
+def state_matches(state: str, wanted: list[str]) -> bool:
+    """True when `state` hits any wanted token: a group (ok/failed/run), a squeue short code, or a prefix."""
+    up = state.upper()
+    for token in wanted:
+        key = token.lower()
+        if key in STATE_GROUPS:
+            if up in STATE_GROUPS[key]:
+                return True
+            continue
+        full = SHORT_STATES.get(token.upper() if token.upper() in SHORT_STATES else "", token.upper())
+        if up.startswith(full):
+            return True
+    return False
+
+
+def render_share(rows: list[dict[str, str]], only: list[str], show_idle: bool) -> Table:
+    """Entitlement against actual usage, heaviest user first; idle service accounts stay hidden unless -a."""
+    if only:
+        rows = [r for r in rows if r["user"] in only]
+    if not show_idle:
+        rows = [r for r in rows if ratio_of(r) > 0]
+
+    cols: list[tuple[str, Literal["left", "right"]]] = [
+        ("USER", "left"),
+        ("SHARES", "left"),
+        ("USAGE", "left"),
+        ("USED / SHARES", "right"),
+    ]
+    table = Table(show_footer=False, pad_edge=False, header_style="")
+    for header, justify in cols:
+        table.add_column(header, justify=justify, no_wrap=True)
+    for r in sorted(rows, key=lambda r: (-ratio_of(r), r["user"])):
+        try:
+            shares, used = float(r["shares"]), float(r["effective"])
+        except ValueError:
+            continue
+        ratio = used / shares if shares else 0.0
+        colour = "color(203)" if ratio >= 1 else "color(221)" if ratio >= 0.5 else "color(78)"
+        table.add_row(
+            r["user"],
+            bar(shares) + Text(f" {shares * 100:5.1f}%"),
+            bar(used) + Text(f" {used * 100:5.1f}%"),
+            Text(f"{ratio:5.2f}x", style=colour),
+        )
+    return table
+
+
+def main() -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # die quietly when piped into head
+    ap = argparse.ArgumentParser(
+        prog="susage",
+        description="Slurm usage: a GitHub-style calendar of daily CPU-hours, and the fair-share table.",
+    )
+    ap.add_argument("-d", "--days", type=int, default=90, metavar="N", help="calendar length in days (default 90)")
+    ap.add_argument(
+        "--day",
+        nargs="?",
+        const="today",
+        metavar="YYYY-MM-DD",
+        help="one day at hour resolution (default: today), plus a per-user bar chart",
+    )
+    ap.add_argument("-u", "--user", help="only these users (comma-separated)")
+    ap.add_argument(
+        "--style",
+        choices=["block", "bar", "num"],
+        default="num",
+        help="day glyph: the hours themselves (default), solid block (GitHub look), or a height ramp (compact)",
+    )
+    ap.add_argument("-s", "--share", action="store_true", help="show the share-vs-usage table instead of the calendar")
+    ap.add_argument(
+        "-t",
+        "--state",
+        metavar="STATE",
+        help="only jobs in this state: ok, failed, run, or a slurm state/short code/prefix; comma-separated",
+    )
+    ap.add_argument("-a", "--all", action="store_true", help="with -s, also list users with no usage in the window")
+    ap.add_argument("--json", action="store_true", help="print the parsed data as JSON instead of a view")
+    args = ap.parse_args()
+    if args.days < 1:
+        ap.error("--days must be at least 1")
+    only = [x.strip() for x in args.user.split(",") if x.strip()] if args.user else []
+
+    console = Console(stderr=False)
+    try:
+        if args.share:
+            rows = fetch_share()
+            if args.json:
+                print(json.dumps([r for r in rows if not only or r["user"] in only], indent=2))
+                return 0
+            if not rows:
+                console.print(Text("sshare returned no users.", style="dim"))
+                return 0
+            console.print(render_share(rows, only, args.all))
+            return 0
+
+        wanted = [t for t in args.state.split(",") if t] if args.state else []
+        if wanted and args.share:
+            console.print("--state does not apply to -s/--share", style="red")
+            return 1
+        label = ", ".join(only) if only else "all users"
+        if args.day:
+            day = datetime.now().date() if args.day == "today" else date.fromisoformat(args.day)
+            jobs = [j for j in fetch_jobs(datetime.combine(day, time())) if job_ok(j, wanted)]
+            buckets, users = day_buckets(jobs, day, only)
+            if args.json:
+                print(json.dumps({"day": day.isoformat(), "hours": buckets, "users": users}, indent=2))
+                return 0
+            if sum(buckets) <= 0:
+                console.print(Text(f"No usage on {day}.", style="dim"))
+                return 0
+            for line in render_day(buckets, users, day, label, args.style):
+                console.print(line)
+            return 0
+
+        since = (datetime.now() - timedelta(days=args.days - 1)).date()
+        usage = day_usage(fetch_jobs(datetime.combine(since, time())), only, since)
+        series = day_series(usage, only)
+        if args.json:
+            print(json.dumps({"days": args.days, "usage": usage}, indent=2))
+            return 0
+        if not series:
+            console.print(Text(f"No jobs in the last {args.days} days.", style="dim"))
+            return 0
+        for line in render_calendar(series, args.days, label, args.style):
+            console.print(line)
+        return 0
+    except RuntimeError as e:
+        console.print(Text(str(e), style="red"))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
